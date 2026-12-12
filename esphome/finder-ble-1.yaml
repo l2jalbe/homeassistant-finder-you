@@ -100,7 +100,13 @@ finder_yesly:
 esp32_ble_tracker:
   scan_parameters:
     interval: 320ms
-    window: 320ms
+    # BLE e WiFi condividono la stessa radio a 2,4 GHz. Con window = interval
+    # (ascolto BLE al 100%) il WiFi restava senza tempo radio e l'access point
+    # registrava moltissime ritrasmissioni. 240/320 = ascolto BLE al 75%:
+    # ritrasmissioni WiFi molto ridotte, telemetria Finder ancora affidabile
+    # (i motori ripetono gli advertising). Se si perdono conferme BLE o
+    # aumentano le correzioni dei gruppi, risalire (es. 280ms).
+    window: 240ms
     active: false
   on_ble_advertise:
     - then:

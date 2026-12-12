@@ -2,6 +2,11 @@
 
 Tutte le modifiche degne di nota a questa integrazione personalizzata per Home Assistant sono documentate in questo file.
 
+## [Non rilasciato]
+
+### Modificato
+- **ESP32 (`esphome/finder-ble-1.yaml`)**: finestra di scansione BLE portata da 320 ms a 240 ms (intervallo invariato a 320 ms). Con l'ascolto BLE al 100% il WiFi a 2,4 GHz degli ESP32 restava senza tempo radio e l'access point registrava moltissime ritrasmissioni; con l'ascolto al 75% le ritrasmissioni sono calate subito. Va riflashato ogni nodo ESP32; l'integrazione in HA non cambia.
+
 ## [0.3.6] - 2026-11-24
 
 ### Corretto
