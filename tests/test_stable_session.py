@@ -419,13 +419,13 @@ from custom_components.finder_you.api.plant import Shutter  # noqa: E402
 SALA_DX = "72a6279a-3ea3-418e-90d0-e821374c3fae"
 SALA_SX = "1bd5ec9e-90d2-4d8d-abb3-498aedcefffc"
 INGRESSO = "7c491637-4a7a-45f1-8528-33c4f550e373"
-CMD_OPEN = "45 0B 00 00 09 59 1E A1 C7 E2 15 00 00 8A 17"   # seq 5, code 09 (apri)
-CMD_CLOSE = "49 0B 00 00 11 83 60 AC 54 E2 15 00 00 8A 17"  # seq 9, code 11 (chiudi)
+CMD_OPEN = "45 0B 00 00 09 59 1E A1 C7 E2 15 00 00 8A 17"   # code 09 (apri)
+CMD_CLOSE = "49 0B 00 00 11 83 60 AC 54 E2 15 00 00 8A 17"  # code 11 (chiudi)
 
 
 def _cmd(frame: str, seq: int) -> list[int]:
     b = _hx(frame)
-    b[0] = 0x40 | seq
+    b[0] = seq * 4  # press counter: each press uses up to 4 values
     return b
 
 
@@ -453,7 +453,7 @@ async def _press(hass, sup, frame, seq, movers, direction):
     sup._motion_now = {}
     sup.handle_command_frame(_cmd(frame, seq))
     sup.handle_command_frame(_cmd(frame, seq))  # duplicate copy from 2nd gateway
-    t0 = sup._active["0B0000"].ts
+    t0 = sup._active["00008A17B"].ts
     for u in movers:
         sup._motion_start[u] = (t0 + 1.0, direction)
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=4))
@@ -470,12 +470,12 @@ async def _teach(hass, sup, seq=1):
 async def test_group_learning_from_motion(hass, tmp_path):
     c, sup = _sup_coord(hass, tmp_path)
     await _teach(hass, sup)
-    assert sup.is_known("0B0000")
-    assert set(sup.members("0B0000")) == {SALA_DX, SALA_SX, INGRESSO}
-    assert sup.code_direction("0B0000", 0x09) == "open"
-    assert sup.code_direction("0B0000", 0x11) == "close"
+    assert sup.is_known("00008A17B")
+    assert set(sup.members("00008A17B")) == {SALA_DX, SALA_SX, INGRESSO}
+    assert sup.code_direction("00008A17B", 0x09) == "open"
+    assert sup.code_direction("00008A17B", 0x11) == "close"
     c.async_set_position.assert_not_called()
-    s = sup.summary()["0B0000"]
+    s = sup.summary()["00008A17B"]
     assert s["membri"] == ["Portafinestra ingresso", "Sala finestra dx", "Sala finestra sx"]
     assert s["codici"] == {"09": "apri", "11": "chiudi"}
 
@@ -510,8 +510,8 @@ async def test_unknown_code_never_corrected(hass, tmp_path):
     c, sup = _sup_coord(hass, tmp_path)
     seq = await _teach(hass, sup)
     c.data = {SALA_DX: 50, SALA_SX: 50, INGRESSO: 50}
-    unknown = CMD_OPEN.replace(" 09 ", " 08 ", 1)
-    await _press(hass, sup, unknown, seq, [SALA_DX, INGRESSO], "open")
+    sup._groups["00008A17B"]["codes"] = {"11": {"close": 2}}  # "apri" not learned yet
+    await _press(hass, sup, CMD_OPEN, seq, [SALA_DX, INGRESSO], "open")
     c.async_set_position.assert_not_called()
 
 
@@ -521,7 +521,7 @@ async def test_superseded_command_not_corrected(hass, tmp_path):
     c.data = {SALA_DX: 0, SALA_SX: 0, INGRESSO: 0}
     sup._motion_start = {}
     sup.handle_command_frame(_cmd(CMD_OPEN, seq))
-    t0 = sup._active["0B0000"].ts
+    t0 = sup._active["00008A17B"].ts
     sup._motion_start[SALA_DX] = (t0 + 0.8, "open")
     sup.handle_command_frame(_cmd(CMD_CLOSE, seq + 1))  # user presses again before 2.5 s
     sup._motion_start[SALA_DX] = (t0 + 1.2, "close")
@@ -534,27 +534,27 @@ async def test_superseded_command_not_corrected(hass, tmp_path):
 async def test_correction_disabled_or_member_excluded(hass, tmp_path):
     c, sup = _sup_coord(hass, tmp_path)
     seq = await _teach(hass, sup)
-    sup.set_correction_enabled("0B0000", False)
+    sup.set_correction_enabled("00008A17B", False)
     c.data = {SALA_DX: 0, SALA_SX: 0, INGRESSO: 0}
     await _press(hass, sup, CMD_OPEN, seq, [SALA_DX, INGRESSO], "open")
     c.async_set_position.assert_not_called()
-    sup.set_correction_enabled("0B0000", True)
-    sup.set_member_included("0B0000", SALA_SX, False)
+    sup.set_correction_enabled("00008A17B", True)
+    sup.set_member_included("00008A17B", SALA_SX, False)
     c.data = {SALA_DX: 0, SALA_SX: 0, INGRESSO: 0}
     await _press(hass, sup, CMD_OPEN, seq + 1, [SALA_DX, INGRESSO], "open")
     c.async_set_position.assert_not_called()
-    sup.set_member_included("0B0000", SALA_SX, True)
+    sup.set_member_included("00008A17B", SALA_SX, True)
     c.data = {SALA_DX: 0, SALA_SX: 0, INGRESSO: 0}
     await _press(hass, sup, CMD_OPEN, seq + 2, [SALA_DX, INGRESSO], "open")
     c.async_set_position.assert_awaited_once_with(SALA_SX, 100)
-    assert sup.corrections("0B0000") == 1
+    assert sup.corrections("00008A17B") == 1
 
 
 async def test_ha_commanded_shutter_not_learned_nor_corrected(hass, tmp_path):
     c, sup = _sup_coord(hass, tmp_path)
     sup.note_ha_command(SALA_SX)
     await _press(hass, sup, CMD_CLOSE, 1, [SALA_DX, SALA_SX], "close")
-    assert SALA_SX not in sup._groups["0B0000"]["members"]
+    assert SALA_SX not in sup._groups["00008A17B"]["members"]
 
 
 async def test_topology_forwards_command_frames(hass, tmp_path):
@@ -576,7 +576,7 @@ async def test_member_still_moving_old_way_is_corrected(hass, tmp_path):
     sup.note_motion(SALA_DX, "opening")
     sup.note_motion(INGRESSO, "opening")
     sup.note_motion(SALA_SX, "closing")
-    t0 = sup._active["0B0000"].ts
+    t0 = sup._active["00008A17B"].ts
     for u in (SALA_DX, INGRESSO):
         sup._motion_start[u] = (t0 + 1.0, "open")
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=4))
@@ -699,14 +699,14 @@ async def test_group_entities_created_dynamically_and_forget(hass, tmp_path):
     sw.hass = hass
     sw.async_write_ha_state = lambda: None
     await sw.async_turn_off()
-    assert sup.member_included("0B0000", SALA_SX) is False
+    assert sup.member_included("00008A17B", SALA_SX) is False
     # forget -> device removed, entities re-created if learned again
     reg = dr.async_get(hass)
-    reg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, "group_0B0000")}, name="Gruppo Finder 0B0000")
+    reg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, "group_00008A17B")}, name="Gruppo Finder 00008A17B")
     btn = next(e for e in added if e.name == "Dimentica gruppo")
     await btn.async_press()
     await hass.async_block_till_done()
-    assert reg.async_get_device(identifiers={(DOMAIN, "group_0B0000")}) is None
+    assert reg.async_get_device(identifiers={(DOMAIN, "group_00008A17B")}) is None
     assert sup.known_groups() == []
     added.clear()
     await _teach(hass, sup, seq=20)
@@ -721,10 +721,10 @@ async def test_group_label_uses_device_rename(hass, tmp_path):
     entry = MockConfigEntry(domain=DOMAIN, data={"email": "a@b.c", "password": "x"})
     entry.add_to_hass(hass)
     reg = dr.async_get(hass)
-    dev = reg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, "group_0B0000")}, name="Gruppo Finder 0B0000")
-    assert sup.label("0B0000") == "Gruppo Finder 0B0000"
+    dev = reg.async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, "group_00008A17B")}, name="Gruppo Finder 00008A17B")
+    assert sup.label("00008A17B") == "Gruppo Finder 00008A17B"
     reg.async_update_device(dev.id, name_by_user="Pulsante sala")
-    assert sup.label("0B0000") == "Pulsante sala"
+    assert sup.label("00008A17B") == "Pulsante sala"
 
 
 async def test_full_entry_setup_smoke(hass, tmp_path):
@@ -765,10 +765,10 @@ async def test_manual_member_is_corrected(hass, tmp_path):
     c, sup = _sup_coord(hass, tmp_path)
     _with_kitchen(c)
     seq = await _teach(hass, sup)  # Cucina dx never seen moving -> not learned
-    assert CUCINA_DX not in sup.members("0B0000")
-    sup.add_manual_member("0B0000", CUCINA_DX)
-    assert CUCINA_DX in sup.members("0B0000") and CUCINA_DX not in sup.learned_members("0B0000")
-    assert "Cucina finestra dx (manuale)" in sup.summary()["0B0000"]["membri"]
+    assert CUCINA_DX not in sup.members("00008A17B")
+    sup.add_manual_member("00008A17B", CUCINA_DX)
+    assert CUCINA_DX in sup.members("00008A17B") and CUCINA_DX not in sup.learned_members("00008A17B")
+    assert "Cucina finestra dx (manuale)" in sup.summary()["00008A17B"]["membri"]
     c.data = {SALA_DX: 0, SALA_SX: 0, INGRESSO: 0, CUCINA_DX: 0}
     await _press(hass, sup, CMD_OPEN, seq, [SALA_DX, SALA_SX, INGRESSO], "open")
     c.async_set_position.assert_awaited_once_with(CUCINA_DX, 100)
@@ -778,7 +778,7 @@ async def test_manual_member_alone_is_not_evidence(hass, tmp_path):
     c, sup = _sup_coord(hass, tmp_path)
     _with_kitchen(c)
     seq = await _teach(hass, sup)
-    sup.add_manual_member("0B0000", CUCINA_DX)
+    sup.add_manual_member("00008A17B", CUCINA_DX)
     c.data = {SALA_DX: 0, SALA_SX: 0, INGRESSO: 0, CUCINA_DX: 0}
     # only the manual member moves: not enough evidence that the group fired
     await _press(hass, sup, CMD_OPEN, seq, [CUCINA_DX], "open")
@@ -789,9 +789,9 @@ async def test_remove_manual_member(hass, tmp_path):
     c, sup = _sup_coord(hass, tmp_path)
     _with_kitchen(c)
     await _teach(hass, sup)
-    sup.add_manual_member("0B0000", CUCINA_DX)
-    sup.remove_manual_member("0B0000", CUCINA_DX)
-    assert CUCINA_DX not in sup.members("0B0000")
+    sup.add_manual_member("00008A17B", CUCINA_DX)
+    sup.remove_manual_member("00008A17B", CUCINA_DX)
+    assert CUCINA_DX not in sup.members("00008A17B")
 
 
 async def test_select_entities_add_and_remove(hass, tmp_path):
@@ -821,7 +821,7 @@ async def test_select_entities_add_and_remove(hass, tmp_path):
     assert add.options == ["—"] and rem.options == ["—", "Cucina finestra dx"]
     await rem.async_select_option("Cucina finestra dx")
     await hass.async_block_till_done()
-    assert CUCINA_DX not in sup.members("0B0000")
+    assert CUCINA_DX not in sup.members("00008A17B")
     n = len(switches)
     await add.async_select_option("Cucina finestra dx")  # can be added again
     await hass.async_block_till_done()

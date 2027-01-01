@@ -2,9 +2,15 @@
 
 Tutte le modifiche degne di nota a questa integrazione personalizzata per Home Assistant sono documentate in questo file.
 
-## [Non rilasciato]
+## [0.3.7] - 2027-01-01
+
+### Corretto
+- **Un pulsante poteva muovere le tapparelle di un altro**: i gruppi erano riconosciuti da un pezzo del contatore di pressioni del pulsante, che cambia ogni 256 messaggi e può diventare uguale a quello di un altro pulsante. Il 30/12/2026 il pulsante della cucina ha preso così il vecchio codice del piano terra, e la correzione automatica chiudeva anche la porta finestra. Ora ogni pulsante è riconosciuto dal suo **indirizzo**, unico e fisso, più la coppia di tasti premuta (i pulsanti a 4 tasti sono due gruppi).
+- **Una pressione conta una volta sola**: i 4 messaggi dei moduli a muro, il messaggio di rilascio dei pulsanti senza batterie e le copie rilanciate dalla mesh anche dopo decine di secondi non sono più contati come pressioni diverse.
 
 ### Modificato
+- I gruppi già appresi vengono collegati al loro pulsante mantenendo nome, impostazioni, tapparelle aggiunte a mano e contatori. I gruppi con un vecchio codice di cui non si conosce il pulsante vengono eliminati e riappresi alle prime pressioni.
+- Sensore *Osservazioni*: l'attributo `codice_gruppo` diventa `pulsante` (indirizzo + coppia di tasti).
 - **ESP32 (`esphome/finder-ble-1.yaml`)**: finestra di scansione BLE portata da 320 ms a 240 ms (intervallo invariato a 320 ms). Con l'ascolto BLE al 100% il WiFi a 2,4 GHz degli ESP32 restava senza tempo radio e l'access point registrava moltissime ritrasmissioni; con l'ascolto al 75% le ritrasmissioni sono calate subito. Va riflashato ogni nodo ESP32; l'integrazione in HA non cambia.
 
 ## [0.3.6] - 2026-11-24

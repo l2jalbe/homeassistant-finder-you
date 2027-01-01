@@ -197,7 +197,7 @@ class GroupObservationsSensor(_GroupEntity, SensorEntity):
     def extra_state_attributes(self) -> dict:
         info = self._sup.summary().get(self._gid, {})
         return {
-            "codice_gruppo": self._gid,
+            "pulsante": self._sup.button_id(self._gid),
             "membri": info.get("membri", []),
             "codici": info.get("codici", {}),
         }

@@ -1,16 +1,25 @@
 """Group command supervisor: learn button/scenario groups and recover misses.
 
 YESLY wall buttons and scenarios drive several shutters with ONE encrypted
-15-byte mesh frame, e.g. (relayed copy)::
+15-byte mesh frame (EnOcean PTM 215B layout)::
 
-    45 0B 00 00  09  59 1E A1 C7  E2 15 00 00 8A 17
-    |  group     cmd  MIC          sender
-    +- 0x40 relayed flag | press sequence (low 6 bits)
+    45 0B 00 00  09   59 1E A1 C7  E2 15 00 00 8A 17
+    counter (LE) code MIC          sender address
+
+The sender address is unique and fixed for each button; relays keep it. The
+counter belongs to the button and grows with every frame, so no part of it
+can identify the button (up to v0.3.6 bytes 1-3 were used as group id: it
+changed every 256 frames and could become that of another button).
+
+Code bits: 0x01 pressed (0 = released), 0x02/0x04 first pair of keys (A),
+0x08/0x10 second pair (B). Wall modules send each press as 4 frames with
+consecutive counters; battery-less buttons send one on press and one on
+release. A group is one pair of keys of one button: "<address><A|B>".
 
 We cannot decrypt it, but we can observe what happens next through the
 plaintext status frames (motion byte). This module:
 
-1. LEARNS, per group id (bytes 1-3), which shutters start moving in the
+1. LEARNS, per group, which shutters start moving in the
    3.5 s after the command and in which direction, and maps each command
    code (byte 4) to "open"/"close" from the observed direction.
 2. RECOVERS: on a later command of a known group with a known code, any
@@ -54,7 +63,9 @@ STORAGE_KEY = "finder_you_groups"
 STORAGE_VERSION = 1
 
 COMMAND_FRAME_LEN = 15
-COMMAND_DEDUP_S = 10.0
+PRESS_BURST_S = 1.5            # frames of one press arrive within this time
+PRESS_FRAMES = 4               # max frames (consecutive counters) of one press
+COUNTER_RESET_S = 600.0        # accept a lower counter only after this silence
 MOTION_MIN_DELAY_S = 0.2       # motion earlier than this is not caused by the command
 CORRECTION_DELAY_S = 2.5       # wait this long for members to start moving
 LEARN_WINDOW_S = 3.5           # motion within this window counts for learning
@@ -69,22 +80,63 @@ MIN_CODE_RATIO = 0.8
 DIRECTION_TARGET = {"open": 100, "close": 0}
 
 
-def parse_command_frame(byte_list: list[int]) -> tuple[str, int, int] | None:
-    """Return (group_id, code, seq) for a 15-byte YESLY command frame."""
+# One-time conversion of groups learned up to v0.3.6, whose id was a piece of
+# the press counter: old group id -> button that used it (verified by pressing
+# the buttons on 2027-01-01). Old groups not listed here are dropped and
+# learned again with their real id.
+LEGACY_GROUPS = {
+    "0B0000": "00008A17B",
+    "280000": "09007E88A",
+    "290000": "09008308A",
+}
+DATA_FORMAT = 2
+
+
+@dataclass(frozen=True)
+class CommandFrame:
+    """Decoded plaintext part of a 15-byte command frame."""
+
+    sender: str  # last 4 bytes of the button address, hex
+    button: str  # sender + pair of keys ("A"/"B")
+    code: int  # code of the press (a release gets the code of its press)
+    pressed: bool
+    counter: int
+
+
+def parse_command_frame(byte_list: list[int]) -> CommandFrame | None:
+    """Decode a 15-byte YESLY command frame, None if it is not a key press."""
     if len(byte_list) != COMMAND_FRAME_LEN:
         return None
-    group_id = "".join(f"{b:02X}" for b in byte_list[1:4])
-    return group_id, byte_list[4], byte_list[0] & 0x3F
+    raw = byte_list[4]
+    if raw & 0x18:
+        pair = "B"
+    elif raw & 0x06:
+        pair = "A"
+    else:
+        return None  # no key
+    sender = "".join(f"{b:02X}" for b in byte_list[11:15])
+    return CommandFrame(
+        sender=sender,
+        button=sender + pair,
+        code=raw | 0x01,
+        pressed=bool(raw & 0x01),
+        counter=int.from_bytes(bytes(byte_list[0:4]), "little"),
+    )
 
 
 @dataclass
 class _Observation:
+    """One press of a button."""
+
     group_id: str
     code: int
-    seq: int
+    counter: int  # first frame received
     ts: float
+    released: bool = False
+    last_ts: float = 0.0  # last frame of the press
     superseded: bool = False
     corrected: set[str] = field(default_factory=set)
+    unsubs: list = field(default_factory=list)
 
 
 class GroupSupervisor:
@@ -96,12 +148,12 @@ class GroupSupervisor:
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         # group_id -> {"obs": int, "members": {uuid: n}, "codes": {"09": {"open": n, "close": n}}}
         self._groups: dict[str, dict[str, Any]] = {}
-        self._seen: dict[tuple[str, int, int], float] = {}
+        # sender -> (highest counter received, time)
+        self._last_counter: dict[str, tuple[int, float]] = {}
         self._active: dict[str, _Observation] = {}
         self._motion_start: dict[str, tuple[float, str]] = {}
         self._motion_now: dict[str, str | None] = {}
         self._ha_cmd_ts: dict[str, float] = {}
-        self._unsubs: list = []
         self.corrections_total = 0
 
     # ---- persistence -------------------------------------------------------
@@ -111,18 +163,63 @@ class GroupSupervisor:
         if isinstance(data, dict):
             self._groups = data.get("groups", {}) or {}
             self.corrections_total = int(data.get("corrections_total", 0))
+            if int(data.get("format", 1)) < DATA_FORMAT:
+                self._convert_legacy_groups()
             _LOGGER.info("Loaded %d learned YESLY groups", len(self._groups))
+
+    def _convert_legacy_groups(self) -> None:
+        """Link the groups of v0.3.6 to their button, drop the unknown ones.
+
+        Converted groups keep their old id as internal key, so that device,
+        names, entities and settings stay as they are.
+        """
+        for gid in list(self._groups):
+            button = LEGACY_GROUPS.get(gid)
+            if button is None:
+                self._groups.pop(gid)
+                self._remove_device(gid)
+                _LOGGER.info("Dropped group %s (old id, button unknown)", gid)
+                continue
+            g = self._groups[gid]
+            g["button"] = button
+            codes: dict[str, dict[str, int]] = {}
+            for code_hex, counts in g.get("codes", {}).items():
+                code = int(code_hex, 16)
+                if not code & 0x1E:
+                    continue  # no key
+                merged = codes.setdefault(f"{code | 0x01:02X}", {})
+                for direction, n in counts.items():
+                    merged[direction] = merged.get(direction, 0) + int(n)
+            g["codes"] = codes
+            _LOGGER.info("Group %s linked to button %s", gid, button)
+        self._save()
+
+    def _group_for(self, button: str) -> str:
+        """Group id of a button (converted groups have an older id)."""
+        for gid, g in self._groups.items():
+            if g.get("button") == button:
+                return gid
+        return button
+
+    def button_id(self, group_id: str) -> str:
+        """Address and pair of keys of the button of a group."""
+        return self._groups.get(group_id, {}).get("button", group_id)
 
     def _save(self) -> None:
         self._store.async_delay_save(
-            lambda: {"groups": self._groups, "corrections_total": self.corrections_total}, 10
+            lambda: {
+                "format": DATA_FORMAT,
+                "groups": self._groups,
+                "corrections_total": self.corrections_total,
+            },
+            10,
         )
 
     @callback
     def async_stop(self) -> None:
-        for unsub in self._unsubs:
-            unsub()
-        self._unsubs.clear()
+        for obs in self._active.values():
+            self._cancel_timers(obs)
+        self._active.clear()
 
     # ---- inputs ----------------------------------------------------------
 
@@ -149,33 +246,64 @@ class GroupSupervisor:
 
     @callback
     def handle_command_frame(self, byte_list: list[int]) -> None:
-        parsed = parse_command_frame(byte_list)
-        if parsed is None:
+        frame = parse_command_frame(byte_list)
+        if frame is None:
             return
-        group_id, code, seq = parsed
         now = time.time()
-        key = (group_id, code, seq)
-        if now - self._seen.get(key, 0) < COMMAND_DEDUP_S:
-            return
-        self._seen[key] = now
-        if len(self._seen) > 200:
-            self._seen = {k: t for k, t in self._seen.items() if now - t < 60}
 
+        # The counter only grows: same or lower = copy relayed by the mesh
+        # (even tens of seconds later), not a new press.
+        last, last_ts = self._last_counter.get(frame.sender, (-1, 0.0))
+        if frame.counter <= last and now - last_ts < COUNTER_RESET_S:
+            return
+        self._last_counter[frame.sender] = (frame.counter, now)
+
+        group_id = self._group_for(frame.button)
         prev = self._active.get(group_id)
+        if prev is not None and prev.code == frame.code:
+            if not frame.pressed and frame.counter < prev.counter + PRESS_FRAMES and not prev.released:
+                prev.released = True
+                if now - prev.ts < PRESS_BURST_S:
+                    self._schedule(prev, now)
+                return
+            if (
+                frame.pressed
+                and not prev.released
+                and frame.counter < prev.counter + PRESS_FRAMES
+                and now - prev.ts < PRESS_BURST_S
+            ):
+                self._schedule(prev, now)
+                return
+
         if prev is not None:
             prev.superseded = True
-        obs = _Observation(group_id, code, seq, now)
+        obs = _Observation(group_id, frame.code, frame.counter, now, released=not frame.pressed)
         self._active[group_id] = obs
-        _LOGGER.debug("Group command %s code %02X seq %d", group_id, code, seq)
+        _LOGGER.debug(
+            "Button %s pressed: group %s code %02X counter %d",
+            frame.button,
+            group_id,
+            frame.code,
+            frame.counter,
+        )
+        self._schedule(obs, now)
 
+    @staticmethod
+    def _cancel_timers(obs: _Observation) -> None:
+        for unsub in obs.unsubs:
+            unsub()
+        obs.unsubs.clear()
+
+    @callback
+    def _schedule(self, obs: _Observation, now: float) -> None:
+        """(Re)start the timers of a press, counted from its last frame."""
+        obs.last_ts = now
+        self._cancel_timers(obs)
         # HassJob runs plain lambdas in the executor: mark them as callbacks
-        self._unsubs = self._unsubs[-20:]
-        self._unsubs.append(
-            async_call_later(self.hass, CORRECTION_DELAY_S, callback(lambda _t: self._async_correct(obs)))
-        )
-        self._unsubs.append(
-            async_call_later(self.hass, LEARN_WINDOW_S, callback(lambda _t: self._async_learn(obs)))
-        )
+        obs.unsubs = [
+            async_call_later(self.hass, CORRECTION_DELAY_S, callback(lambda _t: self._async_correct(obs))),
+            async_call_later(self.hass, LEARN_WINDOW_S, callback(lambda _t: self._async_learn(obs))),
+        ]
 
     # ---- user settings (entities) -------------------------------------------
 
@@ -241,14 +369,19 @@ class GroupSupervisor:
     def forget(self, group_id: str) -> None:
         """Drop everything learned about a group (and its device)."""
         self._groups.pop(group_id, None)
-        self._active.pop(group_id, None)
+        obs = self._active.pop(group_id, None)
+        if obs is not None:
+            self._cancel_timers(obs)
+        self._remove_device(group_id)
+        self._save()
+        self._notify()
+        _LOGGER.info("Forgot group %s", group_id)
+
+    def _remove_device(self, group_id: str) -> None:
         reg = dr.async_get(self.hass)
         dev = reg.async_get_device(identifiers={(DOMAIN, f"group_{group_id}")})
         if dev is not None:
             reg.async_remove_device(dev.id)
-        self._save()
-        self._notify()
-        _LOGGER.info("Forgot group %s", group_id)
 
     @callback
     def _notify(self) -> None:
@@ -331,7 +464,7 @@ class GroupSupervisor:
 
     @callback
     def _async_learn(self, obs: _Observation) -> None:
-        movers = self._movers(obs, obs.ts + LEARN_WINDOW_S)
+        movers = self._movers(obs, obs.last_ts + LEARN_WINDOW_S)
         for uuid in obs.corrected:
             movers.setdefault(uuid, "")  # corrected members stay members
         real = {u: d for u, d in movers.items() if d}
@@ -371,7 +504,7 @@ class GroupSupervisor:
         if direction not in DIRECTION_TARGET:
             return
         target = DIRECTION_TARGET[direction]
-        movers = self._movers(obs, obs.ts + CORRECTION_DELAY_S + 0.5)
+        movers = self._movers(obs, obs.last_ts + CORRECTION_DELAY_S + 0.5)
         learned = set(self.learned_members(obs.group_id))
         if not any(d == direction for u, d in movers.items() if u in learned):
             return  # no evidence the group command was executed: do nothing

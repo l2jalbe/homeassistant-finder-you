@@ -81,16 +81,27 @@ frame cifrato da 15 byte**:
 
 ```
 45 0B 00 00  09  59 1E A1 C7  E2 15 00 00 8A 17
-|  gruppo    cmd  firma        mittente
-+- bit 0x40 = rilanciato, 6 bit bassi = progressivo della pressione
+contatore    cod  firma        indirizzo del pulsante
 ```
+
+- **Indirizzo** (ultimi 4 byte `00 00 8A 17`): unico e fisso per ogni pulsante,
+  uguale anche nelle copie rilanciate dalla mesh. È l'identità del gruppo.
+- **Contatore** (4 byte, little endian): appartiene al pulsante e cresce a ogni
+  messaggio. Un valore già superato è una copia in ritardo. Fino alla v0.3.6 i
+  byte 1-3 erano usati come codice del gruppo: cambiavano ogni 256 messaggi.
+- **Codice**: bit `0x01` = premuto (0 = rilasciato); `0x02`/`0x04` = prima coppia
+  di tasti (A), `0x08`/`0x10` = seconda coppia (B). I moduli a muro mandano 4
+  messaggi per pressione, i pulsanti senza batterie uno alla pressione e uno al
+  rilascio.
+
+Un gruppo è una coppia di tasti di un pulsante, es. `00008A17B`.
 
 Non si può decifrare, ma l'effetto è visibile nei frame di stato (byte del
 motore). Il supervisore:
 
-1. **Impara** (per ogni gruppo = byte 1-3) quali tapparelle *avviano* il motore
+1. **Impara** (per ogni gruppo) quali tapparelle *avviano* il motore
    nei 3,5 s successivi e in che direzione, e associa ogni codice comando
-   (byte 4) ad "apri"/"chiudi". Un gruppo è noto dopo 2 osservazioni con
+   (codice) ad "apri"/"chiudi". Un gruppo è noto dopo 2 osservazioni con
    movimento; una tapparella è membro se si è mossa almeno 2 volte e in almeno
    metà delle osservazioni; un codice è affidabile dopo 2 osservazioni coerenti
    (≥ 80%). Dati salvati in `.storage/finder_you_groups`.

@@ -57,8 +57,8 @@ il sistema Finder non offre.
 reconnections*, *Handshake age*, *Last command age*, *Telemetry age*,
 *Group corrections*.
 
-**Gruppo Finder `<codice>`** — un dispositivo per ogni pulsante/scenario
-appreso (rinominalo, es. "Pulsante sala"):
+**Gruppo Finder `<codice>`** — un dispositivo per ogni pulsante
+appreso, riconosciuto dal suo indirizzo radio (rinominalo, es. "Pulsante sala"):
 - **Correzione automatica** — attiva/disattiva il recupero per il gruppo
 - **Includi `<tapparella>`** — un interruttore per ogni membro
 - **Aggiungi tapparella** / **Rimuovi tapparella aggiunta a mano** — membri
